@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+import math
 
 
 class RiskLevel(IntEnum):
+    UNKNOWN = -1
     LOW = 0
     MODERATE = 1
     HIGH = 2
@@ -15,6 +17,7 @@ class RiskLevel(IntEnum):
 
 
 LEVEL_LABELS: dict[RiskLevel, str] = {
+    RiskLevel.UNKNOWN: "Unknown",
     RiskLevel.LOW: "Low",
     RiskLevel.MODERATE: "Moderate",
     RiskLevel.HIGH: "High",
@@ -23,6 +26,7 @@ LEVEL_LABELS: dict[RiskLevel, str] = {
 }
 
 LEVEL_KEYS: dict[RiskLevel, str] = {
+    RiskLevel.UNKNOWN: "unknown",
     RiskLevel.LOW: "low",
     RiskLevel.MODERATE: "moderate",
     RiskLevel.HIGH: "high",
@@ -77,17 +81,38 @@ def _snow_level(snow_in_hr: float) -> RiskLevel:
     return RiskLevel.LOW
 
 
+def compute_crosswind_mph(
+    wind_mph: float,
+    wind_dir_deg: float,
+    road_bearing_deg: float,
+) -> float:
+    """Return perpendicular crosswind component in mph."""
+    angle_rad = math.radians(wind_dir_deg - road_bearing_deg)
+    return abs(float(wind_mph) * math.sin(angle_rad))
+
+
 def assess(
     wind_mph: float | None,
     rain_in_hr: float | None,
     snow_in_hr: float | None,
     load_weight_lb: int = 0,
+    *,
+    temp_f: float | None = None,
+    crosswind_mph: float | None = None,
+    visibility_mi: float | None = None,
+    truck_profile: str = "loaded_van",
+    data_status: str = "ok",
 ) -> RiskAssessment:
-    """Assess checkpoint risk from weather metrics and truck load weight.
+    """Assess checkpoint risk from weather metrics, hazards, and truck load/profile.
 
-    Worst-condition-wins across wind, rain, and snow, followed by load-weight
-    escalation rules. Load can only raise risk, never lower it.
+    If data_status == "unavailable", returns RiskLevel.UNKNOWN (never Low).
     """
+    if data_status == "unavailable":
+        return RiskAssessment(
+            level=RiskLevel.UNKNOWN,
+            level_label=LEVEL_LABELS[RiskLevel.UNKNOWN],
+            reasons=["Weather data unavailable or beyond forecast horizon: Unknown"],
+        )
     wind = max(0.0, float(wind_mph or 0.0))
     rain = max(0.0, float(rain_in_hr or 0.0))
     snow = max(0.0, float(snow_in_hr or 0.0))
@@ -120,6 +145,41 @@ def assess(
         reasons.append(
             f"Load {load:,} lb > 40,000 lb in 35-44 mph wind: Severe"
         )
+
+    # Empty high-profile trailer rollover risk in strong crosswinds
+    if truck_profile == "empty_van":
+        eff_wind = crosswind_mph if crosswind_mph is not None else wind
+        if eff_wind >= 45.0 and level < RiskLevel.NO_TRAVEL:
+            level = RiskLevel.NO_TRAVEL
+            reasons.append(f"Empty high-profile trailer in {eff_wind:.0f} mph crosswind: No Travel")
+        elif eff_wind >= 35.0 and level < RiskLevel.SEVERE:
+            level = RiskLevel.SEVERE
+            reasons.append(f"Empty high-profile trailer in {eff_wind:.0f} mph crosswind: Severe")
+    elif truck_profile == "hazmat":
+        # Hazmat requires stricter rain/snow/visibility safety margins
+        if (rain >= 0.25 or snow >= 1.0) and level < RiskLevel.SEVERE:
+            level = RiskLevel.SEVERE
+            reasons.append("Hazmat cargo in heavy precipitation: Severe")
+        elif (rain >= 0.10 or snow >= 0.5) and level < RiskLevel.HIGH:
+            level = RiskLevel.HIGH
+            reasons.append("Hazmat cargo in wet/snowy conditions: High")
+    elif truck_profile == "flatbed":
+        if wind >= 30.0 and level < RiskLevel.HIGH:
+            level = RiskLevel.HIGH
+            reasons.append(f"Flatbed cargo in {wind:.0f} mph wind: High")
+
+    # Black-ice hazard: freezing temperature with active precipitation
+    if temp_f is not None and temp_f <= 34.0 and (rain >= 0.05 or snow >= 0.1):
+        target = RiskLevel.SEVERE if temp_f <= 32.0 and rain >= 0.10 else RiskLevel.HIGH
+        if level < target:
+            level = target
+        reasons.append(f"Black-ice hazard: {temp_f:.0f}°F with precipitation")
+
+    # Dense fog hazard: visibility < 0.25 mi
+    if visibility_mi is not None and visibility_mi < 0.25:
+        if level < RiskLevel.HIGH:
+            level = RiskLevel.HIGH
+        reasons.append(f"Dense fog: visibility {visibility_mi:.2f} mi < 0.25 mi")
 
     return RiskAssessment(
         level=level,

@@ -10,11 +10,19 @@ export default function LocationInput({ id, label, placeholder, value, onChange 
   const abortRef = useRef(null);
   const timerRef = useRef(null);
   const wrapRef = useRef(null);
+  const isTypingRef = useRef(false);
+  const prevValueRef = useRef(value);
 
   useEffect(() => {
     if (value?.label && value.label !== query) {
+      isTypingRef.current = false;
       setQuery(value.label);
+    } else if (prevValueRef.current && !value && !isTypingRef.current) {
+      setQuery("");
+      setSuggestions([]);
+      setOpen(false);
     }
+    prevValueRef.current = value;
   }, [value]);
 
   useEffect(() => {
@@ -29,6 +37,7 @@ export default function LocationInput({ id, label, placeholder, value, onChange 
 
   function handleInputChange(e) {
     const next = e.target.value;
+    isTypingRef.current = true;
     setQuery(next);
     setGeoError("");
     if (value) {
@@ -66,6 +75,7 @@ export default function LocationInput({ id, label, placeholder, value, onChange 
   }
 
   function handleSelect(item) {
+    isTypingRef.current = false;
     setQuery(item.label);
     setSuggestions([]);
     setOpen(false);

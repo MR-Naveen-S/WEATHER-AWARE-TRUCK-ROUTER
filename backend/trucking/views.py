@@ -59,7 +59,10 @@ def geocode_view(request):
     q = (request.query_params.get("q") or "").strip()
     if len(q) < 2:
         raise ValidationError({"q": "Query parameter 'q' must be at least 2 characters."})
-    results = geocoding.search_locations(q)
+    mode = (request.query_params.get("mode") or "autocomplete").strip().lower()
+    if mode not in {"autocomplete", "explicit"}:
+        mode = "autocomplete"
+    results = geocoding.search_locations(q, mode=mode)
     return Response({"results": results})
 
 
@@ -76,5 +79,9 @@ def plan_view(request):
         load_weight_lb=data["load_weight_lb"],
         interval_miles=data["interval_miles"],
         waypoints=data.get("waypoints") or [],
+        truck_profile=data.get("truck_profile", "loaded_van"),
+        hos_enabled=data.get("hos_enabled", False),
+        cycle_hours_used=data.get("cycle_hours_used", 0.0),
+        cycle_type=data.get("cycle_type", "70h_8d"),
     )
     return Response(result, status=status.HTTP_200_OK)

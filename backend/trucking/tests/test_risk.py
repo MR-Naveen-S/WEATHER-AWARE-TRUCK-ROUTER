@@ -1,6 +1,6 @@
 from django.test import SimpleTestCase
 
-from trucking.services.risk import RiskLevel, assess
+from trucking.services.risk import RiskLevel, assess, compute_crosswind_mph
 
 
 class RiskTests(SimpleTestCase):
@@ -65,3 +65,27 @@ class RiskTests(SimpleTestCase):
 
         # None inputs treated as 0
         self.assertEqual(assess(None, None, None, 50000).level, RiskLevel.LOW)
+
+    def test_crosswind_black_ice_fog_and_empty_van_rules(self):
+        # Broadside 90 deg crosswind equals full wind speed; headwind 0 deg gives ~0 crosswind
+        self.assertAlmostEqual(compute_crosswind_mph(40.0, 90.0, 0.0), 40.0, delta=0.01)
+        self.assertAlmostEqual(compute_crosswind_mph(40.0, 0.0, 0.0), 0.0, delta=0.01)
+
+        # Empty high-profile van in 38 mph crosswind escalates to Severe
+        empty_res = assess(20.0, 0.0, 0.0, 15000, crosswind_mph=38.0, truck_profile="empty_van")
+        self.assertEqual(empty_res.level, RiskLevel.SEVERE)
+
+        # Black-ice hazard: 31°F with 0.12 in/hr rain -> Severe
+        ice_res = assess(5.0, 0.12, 0.0, 35000, temp_f=31.0)
+        self.assertEqual(ice_res.level, RiskLevel.SEVERE)
+        self.assertTrue(any("Black-ice" in r for r in ice_res.reasons))
+
+        # Dense fog: visibility < 0.25 mi -> High
+        fog_res = assess(5.0, 0.0, 0.0, 35000, visibility_mi=0.15)
+        self.assertEqual(fog_res.level, RiskLevel.HIGH)
+        self.assertTrue(any("Dense fog" in r for r in fog_res.reasons))
+
+        # Unavailable data must return UNKNOWN, never Low
+        unk_res = assess(0.0, 0.0, 0.0, 35000, data_status="unavailable")
+        self.assertEqual(unk_res.level, RiskLevel.UNKNOWN)
+        self.assertEqual(unk_res.level_label, "Unknown")

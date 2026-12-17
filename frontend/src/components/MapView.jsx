@@ -45,7 +45,7 @@ function createStopBadgeIcon(index) {
 const DEFAULT_CENTER = [39.5, -98.35];
 const DEFAULT_ZOOM = 4;
 
-function MapEffects({ bbox, focusedCheckpoint }) {
+function MapEffects({ bbox, focusedCheckpoint, previewLocations }) {
   const map = useMap();
 
   useEffect(() => {
@@ -58,8 +58,20 @@ function MapEffects({ bbox, focusedCheckpoint }) {
         ],
         { padding: [40, 40] }
       );
+      return;
     }
-  }, [bbox, map]);
+
+    const pts = [];
+    if (previewLocations?.origin) pts.push([previewLocations.origin.lat, previewLocations.origin.lng]);
+    (previewLocations?.stops || []).forEach((s) => pts.push([s.lat, s.lng]));
+    if (previewLocations?.destination) pts.push([previewLocations.destination.lat, previewLocations.destination.lng]);
+
+    if (pts.length === 1) {
+      map.flyTo(pts[0], 9, { duration: 0.75 });
+    } else if (pts.length > 1) {
+      map.fitBounds(pts, { padding: [55, 55] });
+    }
+  }, [bbox, previewLocations, map]);
 
   useEffect(() => {
     if (focusedCheckpoint) {
@@ -74,10 +86,12 @@ function MapEffects({ bbox, focusedCheckpoint }) {
 
 export default function MapView({
   plan,
+  previewLocations,
   selectedRouteId,
   onSelectRoute,
   focusedCheckpoint,
   theme = "light",
+  mapStyle = "street",
   heatHour,
   onHeatHourChange,
   heatPlaying,
@@ -93,9 +107,21 @@ export default function MapView({
   const firstRoute = plan?.routes?.[0] || null;
   const startCoord = firstRoute?.checkpoints?.[0]
     ? [firstRoute.checkpoints[0].lat, firstRoute.checkpoints[0].lng]
-    : null;
+    : previewLocations?.origin
+      ? [previewLocations.origin.lat, previewLocations.origin.lng]
+      : null;
   const endCp = firstRoute?.checkpoints?.[firstRoute.checkpoints.length - 1];
-  const endCoord = endCp ? [endCp.lat, endCp.lng] : null;
+  const endCoord = endCp
+    ? [endCp.lat, endCp.lng]
+    : previewLocations?.destination
+      ? [previewLocations.destination.lat, previewLocations.destination.lng]
+      : null;
+  const displayStops = plan?.stops || (previewLocations?.stops || []).map((s, i) => ({
+    index: i + 1,
+    lat: s.lat,
+    lng: s.lng,
+    label: s.label,
+  }));
 
   const checkpointRoutes = showAllCheckpoints
     ? plan?.routes || []
@@ -104,7 +130,7 @@ export default function MapView({
       : [];
 
   return (
-    <div className="map-wrapper">
+    <div className={`map-wrapper ${mapStyle === "satellite" ? "is-satellite" : ""}`}>
       <MapContainer
         center={DEFAULT_CENTER}
         zoom={DEFAULT_ZOOM}
@@ -112,11 +138,24 @@ export default function MapView({
         className="leaflet-map"
       >
         <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          key={mapStyle}
+          attribution={
+            mapStyle === "satellite"
+              ? "Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics"
+              : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+          }
+          url={
+            mapStyle === "satellite"
+              ? "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+              : "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          }
         />
 
-        <MapEffects bbox={plan?.bbox} focusedCheckpoint={focusedCheckpoint} />
+        <MapEffects
+          bbox={plan?.bbox}
+          focusedCheckpoint={focusedCheckpoint}
+          previewLocations={previewLocations}
+        />
 
         {plan?.heatmap && (
           <HeatLayer
@@ -215,7 +254,7 @@ export default function MapView({
         )}
 
         {/* Intermediate Stop Pins (Distinct Diamond Waypoint Badges) */}
-        {(plan?.stops || []).map((stop) => (
+        {displayStops.map((stop) => (
           <Marker
             key={`stop-pin-${stop.index}`}
             position={[stop.lat, stop.lng]}

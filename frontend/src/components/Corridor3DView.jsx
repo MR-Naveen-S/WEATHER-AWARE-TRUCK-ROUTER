@@ -36,7 +36,7 @@ function projectCoord(lat, lng, proj) {
   return new THREE.Vector3(x, 0, z);
 }
 
-function buildMapTexture(proj, theme = "light", onReady) {
+function buildMapTexture(proj, theme = "light", mapStyle = "street", onReady) {
   const canvasSize = 1024;
   const offscreen = document.createElement("canvas");
   offscreen.width = canvasSize;
@@ -83,7 +83,7 @@ function buildMapTexture(proj, theme = "light", onReady) {
         const py = ((tileMercY - minMercY) / planeMercSpan) * canvasSize;
         const pw = (tileMercW / planeMercSpan) * canvasSize;
         ctx.save();
-        if (theme === "dark") {
+        if (theme === "dark" && mapStyle !== "satellite") {
           ctx.filter = "invert(92%) hue-rotate(180deg) brightness(95%) contrast(90%)";
         }
         ctx.drawImage(img, px, py, pw + 0.8, pw + 0.8);
@@ -91,7 +91,10 @@ function buildMapTexture(proj, theme = "light", onReady) {
         texture.needsUpdate = true;
         if (onReady) onReady();
       };
-      img.src = `https://${sub}.tile.openstreetmap.org/${zoom}/${wrappedX}/${ty}.png`;
+      img.src =
+        mapStyle === "satellite"
+          ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${wrappedX}`
+          : `https://${sub}.tile.openstreetmap.org/${zoom}/${wrappedX}/${ty}.png`;
     }
   }
 
@@ -103,22 +106,22 @@ function buildMapTexture(proj, theme = "light", onReady) {
   };
 }
 
-function buildEarthGlobeTexture(theme = "light") {
-  const mercSize = 1024;
+function buildEarthGlobeTexture(theme = "light", mapStyle = "street") {
+  const mercSize = 2048;
   const mercCanvas = document.createElement("canvas");
   mercCanvas.width = mercSize;
   mercCanvas.height = mercSize;
   const mCtx = mercCanvas.getContext("2d");
-  mCtx.fillStyle = theme === "dark" ? "#071923" : "#1e4d6b";
+  mCtx.fillStyle = theme === "dark" ? "#061826" : "#1e4d6b";
   mCtx.fillRect(0, 0, mercSize, mercSize);
 
-  const eqW = 1024;
-  const eqH = 512;
+  const eqW = 2048;
+  const eqH = 1024;
   const eqCanvas = document.createElement("canvas");
   eqCanvas.width = eqW;
   eqCanvas.height = eqH;
   const eCtx = eqCanvas.getContext("2d");
-  eCtx.fillStyle = theme === "dark" ? "#071923" : "#1e4d6b";
+  eCtx.fillStyle = theme === "dark" ? "#061826" : "#1e4d6b";
   eCtx.fillRect(0, 0, eqW, eqH);
 
   const texture = new THREE.CanvasTexture(eqCanvas);
@@ -126,18 +129,25 @@ function buildEarthGlobeTexture(theme = "light") {
   texture.anisotropy = 8;
 
   let cancelled = false;
-  const zoom = 2;
-  const nTiles = 4;
+  const zoom = 3;
+  const nTiles = 8;
   const tilePx = mercSize / nTiles;
   const subdomains = ["a", "b", "c"];
+  let pendingUpdate = false;
 
   function projectMercToEquirect() {
-    for (let py = 0; py < eqH; py++) {
-      const lat = 90 - (py / (eqH - 1)) * 180;
-      const sy = Math.min(mercSize - 1, Math.max(0, Math.floor(mercY(lat) * mercSize)));
-      eCtx.drawImage(mercCanvas, 0, sy, mercSize, 1, 0, py, eqW, 1);
-    }
-    texture.needsUpdate = true;
+    if (pendingUpdate || cancelled) return;
+    pendingUpdate = true;
+    requestAnimationFrame(() => {
+      pendingUpdate = false;
+      if (cancelled) return;
+      for (let py = 0; py < eqH; py++) {
+        const lat = 90 - (py / (eqH - 1)) * 180;
+        const sy = Math.min(mercSize - 1, Math.max(0, Math.floor(mercY(lat) * mercSize)));
+        eCtx.drawImage(mercCanvas, 0, sy, mercSize, 1, 0, py, eqW, 1);
+      }
+      texture.needsUpdate = true;
+    });
   }
 
   for (let tx = 0; tx < nTiles; tx++) {
@@ -148,14 +158,19 @@ function buildEarthGlobeTexture(theme = "light") {
       img.onload = () => {
         if (cancelled) return;
         mCtx.save();
-        if (theme === "dark") {
-          mCtx.filter = "invert(92%) hue-rotate(180deg) brightness(95%) contrast(92%)";
+        if (theme === "dark" && mapStyle !== "satellite") {
+          mCtx.filter = "invert(90%) hue-rotate(195deg) saturate(155%) brightness(106%) contrast(114%)";
+        } else if (mapStyle === "satellite") {
+          mCtx.filter = "brightness(1.1) contrast(1.08) saturate(1.15)";
         }
         mCtx.drawImage(img, tx * tilePx, ty * tilePx, tilePx, tilePx);
         mCtx.restore();
         projectMercToEquirect();
       };
-      img.src = `https://${sub}.tile.openstreetmap.org/${zoom}/${tx}/${ty}.png`;
+      img.src =
+        mapStyle === "satellite"
+          ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${tx}`
+          : `https://${sub}.tile.openstreetmap.org/${zoom}/${tx}/${ty}.png`;
     }
   }
 
@@ -165,6 +180,50 @@ function buildEarthGlobeTexture(theme = "light") {
       cancelled = true;
     },
   };
+}
+
+function latLngToSphere(lat, lng, radius) {
+  const phi = (90 - lat) * (Math.PI / 180);
+  const theta = (lng + 180) * (Math.PI / 180);
+  return new THREE.Vector3(
+    -radius * Math.sin(phi) * Math.cos(theta),
+    radius * Math.cos(phi),
+    radius * Math.sin(phi) * Math.sin(theta)
+  );
+}
+
+function buildCloudLayerTexture() {
+  const w = 1024;
+  const h = 512;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+
+  // Soft procedural atmospheric cloud wisps
+  for (let i = 0; i < 160; i++) {
+    const cx = Math.random() * w;
+    const cy = 40 + Math.random() * (h - 80);
+    const rx = 24 + Math.random() * 75;
+    const ry = 6 + Math.random() * 18;
+    const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, rx);
+    grad.addColorStop(0, "rgba(255, 255, 255, 0.28)");
+    grad.addColorStop(0.5, "rgba(224, 242, 254, 0.12)");
+    grad.addColorStop(1, "rgba(255, 255, 255, 0)");
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(1, ry / rx);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  return tex;
 }
 
 function buildAsphaltTexture() {
@@ -294,6 +353,65 @@ function buildTruckMesh() {
   stripe.position.set(0, 0.92, -0.85);
   group.add(stripe);
 
+  // Trailer Roof Trim, Ribs & Directional Roof Stripe (looks crisp from Top-Down)
+  const roofTrimMat = new THREE.MeshStandardMaterial({
+    color: 0xcbd5e1,
+    metalness: 0.55,
+    roughness: 0.28,
+  });
+  [-0.54, 0.54].forEach((xOff) => {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 3.0), roofTrimMat);
+    rail.position.set(xOff, 1.52, -0.85);
+    group.add(rail);
+  });
+  [-1.9, -1.3, -0.7, -0.1, 0.25].forEach((zOff) => {
+    const rib = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.03, 0.08), roofTrimMat);
+    rib.position.set(0, 1.51, zOff);
+    group.add(rib);
+  });
+
+  // Top-down directional stripe & forward chevron on trailer roof
+  const topStripe = new THREE.Mesh(
+    new THREE.BoxGeometry(0.32, 0.03, 2.55),
+    new THREE.MeshStandardMaterial({ color: 0x063d4d, emissive: 0x0ea5e9, emissiveIntensity: 0.25 })
+  );
+  topStripe.position.set(0, 1.515, -0.95);
+  group.add(topStripe);
+
+  const arrowMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+  const arrowCone = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.42, 4), arrowMat);
+  arrowCone.rotation.x = Math.PI * 0.5;
+  arrowCone.rotation.y = Math.PI * 0.25;
+  arrowCone.scale.set(1, 0.12, 1);
+  arrowCone.position.set(0, 1.53, 0.42);
+  group.add(arrowCone);
+
+  // Rooftop Reefer / AC Cooling Pod on front of trailer
+  const reefer = new THREE.Mesh(
+    new THREE.BoxGeometry(0.74, 0.2, 0.52),
+    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.3, metalness: 0.3 })
+  );
+  reefer.position.set(0, 1.58, 0.48);
+  group.add(reefer);
+  const reeferVent = new THREE.Mesh(
+    new THREE.BoxGeometry(0.54, 0.05, 0.28),
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6 })
+  );
+  reeferVent.position.set(0, 1.69, 0.48);
+  group.add(reeferVent);
+
+  // Trailer Roof Corner Marker Lights
+  const amberMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+  const redMarkerMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+  [-0.52, 0.52].forEach((xOff) => {
+    const frontMk = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 0.08), amberMat);
+    frontMk.position.set(xOff, 1.54, 0.6);
+    group.add(frontMk);
+    const rearMk = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 0.08), redMarkerMat);
+    rearMk.position.set(xOff, 1.54, -2.3);
+    group.add(rearMk);
+  });
+
   // Sleeper Cab
   const cabGeo = new THREE.BoxGeometry(1.08, 0.98, 1.05);
   const cabMat = new THREE.MeshStandardMaterial({
@@ -307,12 +425,34 @@ function buildTruckMesh() {
   cab.position.set(0, 0.85, 1.25);
   group.add(cab);
 
-  // Aerodynamic Roof Deflector
-  const roofGeo = new THREE.BoxGeometry(1.0, 0.2, 0.75);
+  // Aerodynamic Roof Deflector + Sunroof Skylight + Cab Clearance Lights
+  const roofGeo = new THREE.BoxGeometry(1.0, 0.22, 0.82);
   const roof = new THREE.Mesh(roofGeo, cabMat);
-  roof.position.set(0, 1.4, 1.1);
-  roof.rotation.x = 0.22;
+  roof.position.set(0, 1.42, 1.12);
+  roof.rotation.x = 0.24;
   group.add(roof);
+
+  const skylight = new THREE.Mesh(
+    new THREE.BoxGeometry(0.56, 0.05, 0.34),
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.7, roughness: 0.1 })
+  );
+  skylight.position.set(0, 1.52, 1.18);
+  skylight.rotation.x = 0.24;
+  group.add(skylight);
+
+  [-0.3, 0, 0.3].forEach((xOff) => {
+    const cabLight = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.06, 0.07), amberMat);
+    cabLight.position.set(xOff, 1.41, 1.64);
+    group.add(cabLight);
+  });
+
+  // Side Mirrors (give authentic semi-truck silhouette from top view)
+  const mirrorMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.8, roughness: 0.2 });
+  [-0.64, 0.64].forEach((xOff) => {
+    const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.26, 0.08), mirrorMat);
+    mirror.position.set(xOff, 1.02, 1.68);
+    group.add(mirror);
+  });
 
   // Sloped Engine Hood
   const hoodGeo = new THREE.BoxGeometry(0.98, 0.6, 0.78);
@@ -384,10 +524,12 @@ function buildTruckMesh() {
 
 export default function Corridor3DView({
   plan,
+  previewLocations,
   selectedRouteId,
   onSelectRoute,
   focusedCheckpoint,
   theme = "light",
+  mapStyle = "street",
   heatHour,
   onHeatHourChange,
   heatPlaying,
@@ -410,13 +552,21 @@ export default function Corridor3DView({
 
   const [chaseCam, setChaseCam] = useState(false);
   const [showMap, setShowMap] = useState(true);
+  const [truckPaused, setTruckPaused] = useState(false);
+  const [truckSpeed, setTruckSpeed] = useState(1);
   const [hoveredCp, setHoveredCp] = useState(null);
+  const [telemetry, setTelemetry] = useState(null);
 
   const selectedRoute = plan?.routes?.find((r) => r.id === selectedRouteId) || null;
 
   useEffect(() => {
     sceneStateRef.current.chaseCam = chaseCam;
   }, [chaseCam]);
+
+  useEffect(() => {
+    sceneStateRef.current.truckPaused = truckPaused;
+    sceneStateRef.current.truckSpeed = truckSpeed;
+  }, [truckPaused, truckSpeed]);
 
   // Toggle map texture vs dark tactical grid instantaneously without rebuilding 3D scene
   useEffect(() => {
@@ -432,7 +582,25 @@ export default function Corridor3DView({
 
     const width = container.clientWidth || 800;
     const height = container.clientHeight || 600;
-    const proj = getProjection(plan?.bbox);
+
+    // Compute active bbox: full plan bbox, or preview bbox around Origin (+ any stops/dest)
+    let activeBbox = plan?.bbox || null;
+    if (!activeBbox && previewLocations?.origin) {
+      const pts = [previewLocations.origin, ...(previewLocations.stops || [])];
+      if (previewLocations.destination) pts.push(previewLocations.destination);
+      const lats = pts.map((p) => p.lat);
+      const lngs = pts.map((p) => p.lng);
+      const pad = pts.length === 1 ? 1.2 : 0.8;
+      activeBbox = [
+        Math.min(...lats) - pad,
+        Math.min(...lngs) - pad,
+        Math.max(...lats) + pad,
+        Math.max(...lngs) + pad,
+      ];
+    }
+
+    const showMapScene = Boolean(plan || previewLocations?.origin);
+    const proj = getProjection(activeBbox);
     sceneStateRef.current.proj = proj;
 
     const scene = new THREE.Scene();
@@ -440,10 +608,10 @@ export default function Corridor3DView({
     scene.fog = new THREE.FogExp2(0x0b1f29, 0.0052);
 
     const camera = new THREE.PerspectiveCamera(48, width / height, 0.1, 450);
-    if (plan) {
+    if (showMapScene) {
       camera.position.set(0, 38, 48);
     } else {
-      camera.position.set(0, 10, 40);
+      camera.position.set(0, 11, 46);
     }
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
@@ -471,36 +639,148 @@ export default function Corridor3DView({
     rimLight.position.set(-30, 25, -40);
     scene.add(rimLight);
 
-    // 1. Idle 3D Earth Globe (when no route is planned) OR Corridor Map Ground
+    // 1. Idle 3D Earth Globe (when no Origin is selected yet) OR Corridor Map Ground
     let mapLoader = null;
     let globeMesh = null;
+    let cloudMesh = null;
+    let orbitalRing = null;
+    const globePulses = [];
 
-    if (!plan) {
-      mapLoader = buildEarthGlobeTexture(theme);
-      const globeGeo = new THREE.SphereGeometry(15.5, 64, 48);
-      const globeMat = new THREE.MeshStandardMaterial({
+    if (!showMapScene) {
+      mapLoader = buildEarthGlobeTexture(theme, mapStyle);
+      const globeGroup = new THREE.Group();
+      globeGroup.position.set(3.5, 0, 0); // Frame cleanly to the right of the floating drawer
+      globeGroup.rotation.y = -2.15;
+      globeGroup.rotation.z = 0.14;
+      scene.add(globeGroup);
+
+      const R = 14.8;
+      const globeGeo = new THREE.SphereGeometry(R, 72, 54);
+      const globeMat = new THREE.MeshPhongMaterial({
         map: mapLoader.texture,
-        roughness: 0.72,
-        metalness: 0.08,
+        specular: new THREE.Color(0x38bdf8),
+        shininess: 22,
       });
-      globeMesh = new THREE.Mesh(globeGeo, globeMat);
-      scene.add(globeMesh);
+      globeGroup.add(new THREE.Mesh(globeGeo, globeMat));
 
-      // Atmospheric glow rim
-      const atmoGeo = new THREE.SphereGeometry(16.25, 48, 32);
-      const atmoMat = new THREE.MeshBasicMaterial({
+      // Drifting translucent cloud layer for atmospheric parallax
+      const cloudTex = buildCloudLayerTexture();
+      const cloudGeo = new THREE.SphereGeometry(R * 1.022, 64, 48);
+      const cloudMat = new THREE.MeshStandardMaterial({
+        map: cloudTex,
+        transparent: true,
+        opacity: 0.75,
+        depthWrite: false,
+        roughness: 1,
+      });
+      cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
+      globeGroup.add(cloudMesh);
+
+      // Subtle lat/lon graticule cage
+      const gratGeo = new THREE.SphereGeometry(R + 0.08, 24, 16);
+      const gratMat = new THREE.MeshBasicMaterial({
         color: 0x38bdf8,
+        wireframe: true,
+        transparent: true,
+        opacity: 0.055,
+      });
+      globeGroup.add(new THREE.Mesh(gratGeo, gratMat));
+
+      // Global Weather Visual Indicators on the idle globe (Wind streams, Storm cells, Snow zones, Heat bands)
+      const weatherHubs = [
+        { lat: 41.0, lng: -104.0, type: "wind", color: 0x38bdf8 },   // High Plains Wind
+        { lat: 64.0, lng: -18.0, type: "snow", color: 0xe0f2fe },    // North Atlantic Snow
+        { lat: 25.0, lng: -78.0, type: "storm", color: 0xa855f7 },   // Atlantic Storm
+        { lat: 24.0, lng: 54.0, type: "heat", color: 0xf97316 },     // Middle East Heat
+        { lat: 13.0, lng: 80.2, type: "storm", color: 0x6366f1 },    // Bay of Bengal Storm
+        { lat: 46.0, lng: 90.0, type: "wind", color: 0x38bdf8 },     // Central Asia Wind
+      ];
+      weatherHubs.forEach((wh, idx) => {
+        const pos = latLngToSphere(wh.lat, wh.lng, R + 0.35);
+        const normal = pos.clone().normalize();
+        const ringGeo = new THREE.RingGeometry(0.45, 0.85, 24);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: wh.color,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.78,
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.position.copy(pos);
+        ring.lookAt(pos.clone().add(normal));
+        globeGroup.add(ring);
+
+        const coreGeo =
+          wh.type === "snow"
+            ? new THREE.OctahedronGeometry(0.32, 0)
+            : new THREE.SphereGeometry(0.28, 12, 12);
+        const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: wh.color }));
+        core.position.copy(pos.clone().addScaledVector(normal, 0.25));
+        globeGroup.add(core);
+
+        // Wind/jetstream arc for wind hubs
+        if (wh.type === "wind") {
+          const p2 = latLngToSphere(wh.lat + 4, wh.lng + 22, R + 0.35);
+          const mid = pos.clone().add(p2).multiplyScalar(0.5).normalize().multiplyScalar(R + 1.4);
+          const curve = new THREE.QuadraticBezierCurve3(pos, mid, p2);
+          const arc = new THREE.Mesh(
+            new THREE.TubeGeometry(curve, 20, 0.06, 6, false),
+            new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65 })
+          );
+          globeGroup.add(arc);
+          const pulse = new THREE.Mesh(
+            new THREE.SphereGeometry(0.18, 10, 10),
+            new THREE.MeshBasicMaterial({ color: 0xbae6fd })
+          );
+          globeGroup.add(pulse);
+          globePulses.push({ mesh: pulse, curve, t: (idx * 0.25) % 1 });
+        }
+      });
+
+      // Soft Fresnel Atmospheric Rim Shader
+      const atmoGeo = new THREE.SphereGeometry(R * 1.13, 64, 48);
+      const atmoMat = new THREE.ShaderMaterial({
+        vertexShader: `
+          varying vec3 vNormal;
+          void main() {
+            vNormal = normalize(normalMatrix * normal);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          varying vec3 vNormal;
+          void main() {
+            float intensity = pow(0.66 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 3.2);
+            gl_FragColor = vec4(0.22, 0.74, 0.97, 1.0) * intensity * 0.9;
+          }
+        `,
+        blending: THREE.AdditiveBlending,
         side: THREE.BackSide,
         transparent: true,
-        opacity: 0.18,
+        depthWrite: false,
       });
-      scene.add(new THREE.Mesh(atmoGeo, atmoMat));
+      const atmoMesh = new THREE.Mesh(atmoGeo, atmoMat);
+      atmoMesh.position.copy(globeGroup.position);
+      scene.add(atmoMesh);
 
-      // Subtle starfield around the globe
+      // Subtle aerospace orbital telemetry ring
+      const ringGeo = new THREE.TorusGeometry(R * 1.24, 0.035, 8, 128);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.22,
+      });
+      orbitalRing = new THREE.Mesh(ringGeo, ringMat);
+      orbitalRing.position.copy(globeGroup.position);
+      orbitalRing.rotation.x = 1.15;
+      orbitalRing.rotation.y = 0.25;
+      scene.add(orbitalRing);
+
+      // Crisp starfield around the globe
       const starGeo = new THREE.BufferGeometry();
-      const starPos = new Float32Array(300 * 3);
-      for (let i = 0; i < 300; i++) {
-        const r = 65 + Math.random() * 55;
+      const starPos = new Float32Array(450 * 3);
+      for (let i = 0; i < 450; i++) {
+        const r = 65 + Math.random() * 65;
         const theta = Math.random() * Math.PI * 2;
         const phi = Math.acos(2 * Math.random() - 1);
         starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
@@ -511,14 +791,16 @@ export default function Corridor3DView({
       scene.add(
         new THREE.Points(
           starGeo,
-          new THREE.PointsMaterial({ color: 0xe2e8f0, size: 0.45, transparent: true, opacity: 0.65 })
+          new THREE.PointsMaterial({ color: 0xe2e8f0, size: 0.42, transparent: true, opacity: 0.78 })
         )
       );
-      sceneStateRef.current.mapMesh = globeMesh;
+      globeMesh = globeGroup;
+      controls.target.copy(globeGroup.position);
+      sceneStateRef.current.mapMesh = globeGroup;
       sceneStateRef.current.gridHelper = null;
     } else {
-      // Real Map Ground Plane (OSM tiles mapped to exact Mercator bbox)
-      mapLoader = buildMapTexture(proj, theme);
+      // Real Map Ground Plane (OSM or Esri Satellite tiles mapped to exact Mercator bbox)
+      mapLoader = buildMapTexture(proj, theme, mapStyle);
       const mapGeo = new THREE.PlaneGeometry(PLANE_SIZE, PLANE_SIZE);
       mapGeo.rotateX(-Math.PI / 2);
       const mapMat = new THREE.MeshStandardMaterial({
@@ -553,6 +835,50 @@ export default function Corridor3DView({
     const shatterGroup = new THREE.Group();
     scene.add(shatterGroup);
     const asphaltTex = buildAsphaltTexture();
+
+    // Preview pins when Origin (+ optional Stops/Dest) are picked before full plan loads
+    if (!plan && previewLocations?.origin) {
+      const addPreviewTeardrop = (pt, color, emissive) => {
+        const pos = projectCoord(pt.lat, pt.lng, proj);
+        const ringGeo = new THREE.RingGeometry(0.6, 0.92, 32);
+        ringGeo.rotateX(-Math.PI / 2);
+        const ring = new THREE.Mesh(
+          ringGeo,
+          new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
+        );
+        ring.position.set(pos.x, 0.14, pos.z);
+        routeGroup.add(ring);
+
+        const pinMat = new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity: 0.45, roughness: 0.25 });
+        const coneGeo = new THREE.ConeGeometry(0.56, 1.45, 20);
+        coneGeo.rotateX(Math.PI);
+        const cone = new THREE.Mesh(coneGeo, pinMat);
+        cone.position.set(pos.x, 1.0, pos.z);
+        routeGroup.add(cone);
+
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.6, 20, 20), pinMat);
+        head.position.set(pos.x, 1.85, pos.z);
+        routeGroup.add(head);
+
+        const dot = new THREE.Mesh(new THREE.SphereGeometry(0.24, 12, 12), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+        dot.position.set(pos.x, 1.85, pos.z);
+        routeGroup.add(dot);
+      };
+
+      addPreviewTeardrop(previewLocations.origin, 0x0ea5e9, 0x0369a1);
+      if (previewLocations.destination) {
+        addPreviewTeardrop(previewLocations.destination, 0xdc2626, 0x991b1b);
+      }
+      (previewLocations.stops || []).forEach((stop) => {
+        const pos = projectCoord(stop.lat, stop.lng, proj);
+        const diamond = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.62, 0),
+          new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xd97706, emissiveIntensity: 0.6 })
+        );
+        diamond.position.set(pos.x, 1.25, pos.z);
+        routeGroup.add(diamond);
+      });
+    }
 
     function spawnGemShatter(originPos) {
       const shardGeo = new THREE.TetrahedronGeometry(0.24, 0);
@@ -776,6 +1102,46 @@ export default function Corridor3DView({
 
             pickables.push(tower, cap);
           }
+
+          // 3D Weather Phenomenon Halos at checkpoints (Wind, Snow, Storm, Heat)
+          if (cp.wind_mph >= 25) {
+            const wRingGeo = new THREE.TorusGeometry(0.65, 0.05, 8, 24);
+            wRingGeo.rotateX(Math.PI / 2);
+            const wRing = new THREE.Mesh(
+              wRingGeo,
+              new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.8 })
+            );
+            wRing.position.set(pos.x, 1.35, pos.z);
+            routeGroup.add(wRing);
+          }
+          if (cp.snow_in_hr >= 0.5) {
+            const snowCrystal = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.4, 0),
+              new THREE.MeshStandardMaterial({ color: 0xe0f2fe, emissive: 0x7dd3fc, emissiveIntensity: 0.6 })
+            );
+            snowCrystal.position.set(pos.x, 2.2, pos.z);
+            routeGroup.add(snowCrystal);
+          }
+          if (cp.rain_in_hr >= 0.25) {
+            const stormRingGeo = new THREE.RingGeometry(0.55, 0.85, 20);
+            stormRingGeo.rotateX(-Math.PI / 2);
+            const stormRing = new THREE.Mesh(
+              stormRingGeo,
+              new THREE.MeshBasicMaterial({ color: 0x818cf8, side: THREE.DoubleSide, transparent: true, opacity: 0.75 })
+            );
+            stormRing.position.set(pos.x, 0.2, pos.z);
+            routeGroup.add(stormRing);
+          }
+          if (cp.temp_f >= 90) {
+            const heatRingGeo = new THREE.RingGeometry(0.6, 0.9, 20);
+            heatRingGeo.rotateX(-Math.PI / 2);
+            const heatRing = new THREE.Mesh(
+              heatRingGeo,
+              new THREE.MeshBasicMaterial({ color: 0xf97316, side: THREE.DoubleSide, transparent: true, opacity: 0.75 })
+            );
+            heatRing.position.set(pos.x, 0.18, pos.z);
+            routeGroup.add(heatRing);
+          }
         });
       }
 
@@ -879,22 +1245,58 @@ export default function Corridor3DView({
     ro.observe(container);
 
     let animId = 0;
+    let lastTelUpdate = 0;
     function animate() {
       animId = requestAnimationFrame(animate);
+      if (document.hidden) return;
 
       if (globeMesh) {
-        globeMesh.rotation.y += 0.002;
+        globeMesh.rotation.y += 0.0018;
       }
+      if (cloudMesh) {
+        cloudMesh.rotation.y += 0.0006;
+      }
+      if (orbitalRing) {
+        orbitalRing.rotation.z += 0.0012;
+      }
+      globePulses.forEach((p) => {
+        p.t = (p.t + 0.006) % 1;
+        p.mesh.position.copy(p.curve.getPointAt(p.t));
+      });
 
       const st = sceneStateRef.current;
       if (st.truckCurve && truck.visible) {
         const prevT = st.truckT;
-        st.truckT = (st.truckT + 0.0014) % 1;
+        if (!st.truckPaused) {
+          st.truckT = (st.truckT + 0.0014 * (st.truckSpeed || 1)) % 1;
+        }
         if (st.truckT < prevT) {
           // Reset stop gems at start of each trip loop
           stopGems.forEach((g) => {
             g.collected = false;
             g.mesh.visible = true;
+          });
+        }
+
+        const nowMs = performance.now();
+        if (selectedRoute && nowMs - lastTelUpdate > 160) {
+          lastTelUpdate = nowMs;
+          const mile = st.truckT * selectedRoute.distance_mi;
+          const cps = selectedRoute.checkpoints;
+          const nearestCp = cps.reduce((best, cur) =>
+            Math.abs(cur.mile - mile) < Math.abs(best.mile - mile) ? cur : best
+          , cps[0]);
+          setTelemetry({
+            mile: mile.toFixed(1),
+            total: selectedRoute.distance_mi.toFixed(1),
+            pct: Math.round(st.truckT * 100),
+            level: nearestCp?.level ?? 0,
+            levelLabel: nearestCp?.level_label ?? "Low",
+            wind: nearestCp?.wind_mph ?? 0,
+            rain: nearestCp?.rain_in_hr ?? 0,
+            snow: nearestCp?.snow_in_hr ?? 0,
+            temp: nearestCp?.temp_f ?? 0,
+            reasons: nearestCp?.reasons || [],
           });
         }
 
@@ -969,7 +1371,7 @@ export default function Corridor3DView({
       controls.dispose();
       renderer.dispose();
     };
-  }, [plan, selectedRouteId, theme]);
+  }, [plan, previewLocations, selectedRouteId, theme, mapStyle]);
 
   // Update 3D heatmap discs instantaneously on slider scrub
   useEffect(() => {
@@ -980,10 +1382,13 @@ export default function Corridor3DView({
       if (!heatVisible) return;
       const pt = plan.heatmap.points[mesh.userData.ptIndex];
       const score = pt?.scores?.[heatHour] ?? 0;
+      const wind = pt?.winds?.[heatHour] ?? 0;
       const meta = getRiskMeta(score);
+      const windNorm = Math.min(1.0, wind / 35);
       mesh.material.color.set(meta.color);
-      mesh.material.opacity = 0.22 + score * 0.16;
-      mesh.scale.set(1 + score * 0.25, 1 + score * 1.4, 1 + score * 0.25);
+      mesh.material.opacity = Math.min(0.92, 0.2 + score * 0.16 + windNorm * 0.35);
+      const rScale = 0.55 + score * 0.35 + windNorm * 0.95;
+      mesh.scale.set(rScale, 1 + score * 1.6 + windNorm * 0.8, rScale);
     });
   }, [plan, heatHour, heatVisible]);
 
@@ -1047,11 +1452,11 @@ export default function Corridor3DView({
         </label>
       </div>
 
-      {!plan && (
+      {!plan && !previewLocations?.origin && (
         <div className="three-empty-overlay globe-overlay">
           <div className="three-empty-title">3D Weather Globe Ready</div>
           <div className="three-empty-sub">
-            Drag to spin the Earth &bull; Select Origin &amp; Destination to launch the 3D route corridor.
+            Drag to spin the Earth &bull; Select Origin to zoom in, then add Destination or Stops.
           </div>
         </div>
       )}
@@ -1083,6 +1488,59 @@ export default function Corridor3DView({
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {plan && telemetry && telemetry.level >= 2 && (
+        <div
+          className="three-cab-alert"
+          style={{ borderColor: getRiskMeta(telemetry.level).color }}
+          role="alert"
+        >
+          <strong>Cab Hazard Alert ({telemetry.levelLabel})</strong> &bull; Mile {telemetry.mile}:{" "}
+          {telemetry.reasons?.[0] || "Elevated weather risk ahead"}
+        </div>
+      )}
+
+      {plan && telemetry && (
+        <div className="three-telemetry-pill" role="status">
+          <span
+            className="advisor-dot"
+            style={{ backgroundColor: getRiskMeta(telemetry.level).color }}
+          />
+          <span>
+            Mile <strong>{telemetry.mile}</strong> / {telemetry.total} ({telemetry.pct}%)
+          </span>
+          <span className="wx-ind-strip">
+            <span className={`wx-ind ${telemetry.wind >= 25 ? "is-hot" : ""}`} title="Wind">
+              Wind {telemetry.wind.toFixed(0)}m
+            </span>
+            <span className={`wx-ind ${telemetry.snow >= 0.5 ? "is-snow" : ""}`} title="Snow">
+              Snow {telemetry.snow.toFixed(1)}&quot;
+            </span>
+            <span className={`wx-ind ${telemetry.rain >= 0.25 ? "is-storm" : ""}`} title="Storm/Rain">
+              Storm {telemetry.rain.toFixed(2)}&quot;
+            </span>
+            <span className={`wx-ind ${telemetry.temp >= 90 ? "is-heat" : ""}`} title="Heat/Temp">
+              Heat {telemetry.temp.toFixed(0)}°F
+            </span>
+          </span>
+          <button
+            type="button"
+            className="hud-mini-btn"
+            onClick={() => setTruckPaused((p) => !p)}
+            title={truckPaused ? "Resume truck" : "Pause truck"}
+          >
+            {truckPaused ? "Resume" : "Pause"}
+          </button>
+          <button
+            type="button"
+            className="hud-mini-btn"
+            onClick={() => setTruckSpeed((s) => (s === 1 ? 2 : s === 2 ? 4 : 1))}
+            title="Cycle simulation speed"
+          >
+            {truckSpeed}x
+          </button>
         </div>
       )}
 

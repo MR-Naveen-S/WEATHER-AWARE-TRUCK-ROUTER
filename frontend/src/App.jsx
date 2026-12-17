@@ -1,21 +1,75 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { createPlan } from "./api.js";
 import PlanForm from "./components/PlanForm.jsx";
 import RouteCards from "./components/RouteCards.jsx";
 import CheckpointTable from "./components/CheckpointTable.jsx";
 import MapView from "./components/MapView.jsx";
-import Corridor3DView from "./components/Corridor3DView.jsx";
+
+const Corridor3DView = lazy(() => import("./components/Corridor3DView.jsx"));
+
+class WebGLErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const [plan, setPlan] = useState(null);
+  const [lastPayload, setLastPayload] = useState(null);
+  const [previewLocations, setPreviewLocations] = useState({
+    origin: null,
+    stops: [],
+    destination: null,
+  });
   const [selectedRouteId, setSelectedRouteId] = useState(null);
   const [focusedCheckpoint, setFocusedCheckpoint] = useState(null);
   const [viewMode, setViewMode] = useState("3d");
+  const [mapStyle, setMapStyle] = useState("satellite");
+  const [activeTab, setActiveTab] = useState("plan");
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [copiedShare, setCopiedShare] = useState(false);
+  const [recentTrips, setRecentTrips] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("recentTrips") || "[]");
+    } catch {
+      return [];
+    }
+  });
+  const [initialPreset] = useState(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const o = sp.get("o");
+      const d = sp.get("d");
+      if (!o || !d) return null;
+      const [oLat, oLng, ...oLbl] = o.split(",");
+      const [dLat, dLng, ...dLbl] = d.split(",");
+      return {
+        origin: { lat: Number(oLat), lng: Number(oLng), label: oLbl.join(",") || "Origin" },
+        destination: { lat: Number(dLat), lng: Number(dLng), label: dLbl.join(",") || "Destination" },
+        loadWeight: sp.get("w") || "35000",
+        intervalMiles: Number(sp.get("i") || 25),
+        truckProfile: sp.get("p") || "loaded_van",
+        hosEnabled: sp.get("hos") === "1",
+      };
+    } catch {
+      return null;
+    }
+  });
   const [theme, setTheme] = useState(() => {
     try {
-      return localStorage.getItem("theme") || "light";
+      return localStorage.getItem("theme") || "dark";
     } catch {
-      return "light";
+      return "dark";
     }
   });
   const [loading, setLoading] = useState(false);
@@ -43,7 +97,8 @@ export default function App() {
     return () => clearInterval(id);
   }, [heatPlaying, plan]);
 
-  async function handlePlanSubmit(payload) {
+  const handlePlanSubmit = useCallback(async (payload) => {
+    setLastPayload(payload);
     setLoading(true);
     setError("");
     setHeatPlaying(false);
@@ -53,78 +108,167 @@ export default function App() {
       setSelectedRouteId(result.recommended_route_id || result.routes?.[0]?.id || null);
       setFocusedCheckpoint(null);
       setHeatHour(0);
+      setActiveTab("routes");
+      setDrawerOpen(true);
+
+      const title = `${payload.origin?.label?.split(",")[0] || "Origin"} → ${payload.destination?.label?.split(",")[0] || "Dest"}`;
+      setRecentTrips((prev) => {
+        const next = [
+          {
+            title,
+            origin: payload.origin,
+            destination: payload.destination,
+            stops: payload.waypoints || [],
+          },
+          ...prev.filter((t) => t.title !== title),
+        ].slice(0, 5);
+        try {
+          localStorage.setItem("recentTrips", JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
     } catch (err) {
       setError(err.message || "Failed to generate route plan.");
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  function handleSelectDeparture(newIso) {
+    if (!lastPayload || loading) return;
+    handlePlanSubmit({ ...lastPayload, departure: newIso });
+  }
+
+  function handleShareTrip() {
+    if (!lastPayload) return;
+    const sp = new URLSearchParams();
+    sp.set("o", `${lastPayload.origin.lat},${lastPayload.origin.lng},${lastPayload.origin.label || ""}`);
+    sp.set("d", `${lastPayload.destination.lat},${lastPayload.destination.lng},${lastPayload.destination.label || ""}`);
+    sp.set("w", String(lastPayload.load_weight_lb));
+    sp.set("i", String(lastPayload.interval_miles));
+    if (lastPayload.truck_profile) sp.set("p", lastPayload.truck_profile);
+    if (lastPayload.hos_enabled) sp.set("hos", "1");
+    const url = `${window.location.origin}${window.location.pathname}?${sp.toString()}`;
+    navigator.clipboard?.writeText(url);
+    setCopiedShare(true);
+    setTimeout(() => setCopiedShare(false), 2000);
   }
 
   const selectedRoute = plan?.routes?.find((r) => r.id === selectedRouteId) || null;
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <header className="brand-header">
-          <div className="brand-header-row">
-            <div>
-              <div className="brand-eyebrow">DISPATCH SAFETY PLANNER</div>
-              <h1 className="brand-title">Weather-Aware Truck Router</h1>
-            </div>
-            <button
-              type="button"
-              className="theme-toggle-btn"
-              onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-              aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
-              title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+    <div className="command-shell">
+      {/* Full-bleed Map / 3D Canvas */}
+      <main className="command-canvas">
+        {loading && (
+          <div className="map-loading-overlay" role="status" aria-live="polite">
+            <span className="map-loading-spinner" aria-hidden="true" />
+            <span>Loading routes &amp; weather corridor...</span>
+          </div>
+        )}
+
+        {viewMode === "3d" ? (
+          <WebGLErrorBoundary
+            fallback={
+              <MapView
+                plan={plan}
+                previewLocations={previewLocations}
+                selectedRouteId={selectedRouteId}
+                onSelectRoute={(id) => {
+                  setSelectedRouteId(id);
+                  setFocusedCheckpoint(null);
+                }}
+                focusedCheckpoint={focusedCheckpoint}
+                theme={theme}
+                mapStyle={mapStyle}
+                heatHour={heatHour}
+                onHeatHourChange={(h) => {
+                  setHeatPlaying(false);
+                  setHeatHour(h);
+                }}
+                heatPlaying={heatPlaying}
+                onToggleHeatPlay={() => setHeatPlaying((p) => !p)}
+                heatVisible={heatVisible}
+                onToggleHeatVisible={setHeatVisible}
+              />
+            }
+          >
+            <Suspense
+              fallback={
+                <div className="map-loading-overlay" role="status">
+                  <span className="map-loading-spinner" aria-hidden="true" />
+                  <span>Loading 3D engine...</span>
+                </div>
+              }
             >
-              {theme === "light" ? (
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                </svg>
-              ) : (
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <circle cx="12" cy="12" r="5" />
-                  <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
-                </svg>
-              )}
-              <span>{theme === "light" ? "Dark" : "Light"}</span>
-            </button>
-          </div>
-        </header>
-
-        <PlanForm onSubmit={handlePlanSubmit} loading={loading} />
-
-        {error && (
-          <div className="error-banner" role="alert">
-            {error}
-          </div>
+              <Corridor3DView
+                plan={plan}
+                previewLocations={previewLocations}
+                selectedRouteId={selectedRouteId}
+                onSelectRoute={(id) => {
+                  setSelectedRouteId(id);
+                  setFocusedCheckpoint(null);
+                }}
+                focusedCheckpoint={focusedCheckpoint}
+                theme={theme}
+                mapStyle={mapStyle}
+                heatHour={heatHour}
+                onHeatHourChange={(h) => {
+                  setHeatPlaying(false);
+                  setHeatHour(h);
+                }}
+                heatPlaying={heatPlaying}
+                onToggleHeatPlay={() => setHeatPlaying((p) => !p)}
+                heatVisible={heatVisible}
+                onToggleHeatVisible={setHeatVisible}
+              />
+            </Suspense>
+          </WebGLErrorBoundary>
+        ) : (
+          <MapView
+            plan={plan}
+            previewLocations={previewLocations}
+            selectedRouteId={selectedRouteId}
+            onSelectRoute={(id) => {
+              setSelectedRouteId(id);
+              setFocusedCheckpoint(null);
+            }}
+            focusedCheckpoint={focusedCheckpoint}
+            theme={theme}
+            mapStyle={mapStyle}
+            heatHour={heatHour}
+            onHeatHourChange={(h) => {
+              setHeatPlaying(false);
+              setHeatHour(h);
+            }}
+            heatPlaying={heatPlaying}
+            onToggleHeatPlay={() => setHeatPlaying((p) => !p)}
+            heatVisible={heatVisible}
+            onToggleHeatVisible={setHeatVisible}
+          />
         )}
+      </main>
 
-        {!plan && !loading && !error && (
-          <div className="empty-state">
-            Select an origin, destination, departure time, and load weight to compare up to
-            3 routes with ETA-aligned weather risk.
+      {/* Top Floating Command Bar */}
+      <header className="top-command-bar">
+        <div className="top-brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <path d="M3 17h2l2-5h9l3 5h2" />
+              <circle cx="7" cy="17" r="2" />
+              <circle cx="17" cy="17" r="2" />
+              <path d="M5 12V7a2 2 0 0 1 2-2h7l3 4" />
+            </svg>
+          </span>
+          <div>
+            <div className="brand-title-compact">Weather-Aware Truck Router</div>
+            <div className="brand-sub-compact">ETA Weather &bull; Load Risk &bull; 3D Corridor</div>
           </div>
-        )}
+        </div>
 
-        <RouteCards
-          plan={plan}
-          selectedRouteId={selectedRouteId}
-          onSelectRoute={(id) => {
-            setSelectedRouteId(id);
-            setFocusedCheckpoint(null);
-          }}
-        />
-
-        <CheckpointTable
-          route={selectedRoute}
-          onSelectCheckpoint={(cp) => setFocusedCheckpoint({ ...cp, _ts: Date.now() })}
-        />
-      </aside>
-
-      <main className="map-pane">
-        <div className="view-mode-switcher" role="group" aria-label="Map view mode">
+        <div className="view-mode-switcher" role="group" aria-label="Map view mode and style">
           <button
             type="button"
             className={`view-mode-btn ${viewMode === "3d" ? "is-active" : ""}`}
@@ -141,50 +285,129 @@ export default function App() {
           >
             2D Map
           </button>
+          <span className="switcher-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className={`view-mode-btn ${mapStyle === "street" ? "is-active" : ""}`}
+            onClick={() => setMapStyle("street")}
+            aria-pressed={mapStyle === "street"}
+          >
+            Street
+          </button>
+          <button
+            type="button"
+            className={`view-mode-btn ${mapStyle === "satellite" ? "is-active" : ""}`}
+            onClick={() => setMapStyle("satellite")}
+            aria-pressed={mapStyle === "satellite"}
+          >
+            Satellite
+          </button>
         </div>
 
-        {viewMode === "3d" ? (
-          <Corridor3DView
-            plan={plan}
-            selectedRouteId={selectedRouteId}
-            onSelectRoute={(id) => {
-              setSelectedRouteId(id);
-              setFocusedCheckpoint(null);
-            }}
-            focusedCheckpoint={focusedCheckpoint}
-            theme={theme}
-            heatHour={heatHour}
-            onHeatHourChange={(h) => {
-              setHeatPlaying(false);
-              setHeatHour(h);
-            }}
-            heatPlaying={heatPlaying}
-            onToggleHeatPlay={() => setHeatPlaying((p) => !p)}
-            heatVisible={heatVisible}
-            onToggleHeatVisible={setHeatVisible}
-          />
-        ) : (
-          <MapView
-            plan={plan}
-            selectedRouteId={selectedRouteId}
-            onSelectRoute={(id) => {
-              setSelectedRouteId(id);
-              setFocusedCheckpoint(null);
-            }}
-            focusedCheckpoint={focusedCheckpoint}
-            theme={theme}
-            heatHour={heatHour}
-            onHeatHourChange={(h) => {
-              setHeatPlaying(false);
-              setHeatHour(h);
-            }}
-            heatPlaying={heatPlaying}
-            onToggleHeatPlay={() => setHeatPlaying((p) => !p)}
-            heatVisible={heatVisible}
-            onToggleHeatVisible={setHeatVisible}
-          />
-        )}
-      </main>
+        <div className="top-actions">
+          {lastPayload && (
+            <button
+              type="button"
+              className="top-pill-btn"
+              onClick={handleShareTrip}
+              title="Copy shareable trip link"
+            >
+              {copiedShare ? "Copied!" : "Share"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="top-pill-btn"
+            onClick={() => setDrawerOpen((o) => !o)}
+          >
+            {drawerOpen ? "Hide Panel" : "Show Panel"}
+          </button>
+          <button
+            type="button"
+            className="top-pill-btn"
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+          >
+            {theme === "light" ? "Dark" : "Light"}
+          </button>
+        </div>
+      </header>
+
+      {/* Floating Left Glass Drawer with Clean Tabs */}
+      {drawerOpen && (
+        <aside className="floating-drawer" aria-label="Trip planner and route details">
+          <nav className="drawer-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "plan"}
+              className={`drawer-tab ${activeTab === "plan" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("plan")}
+            >
+              Trip Setup
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "routes"}
+              disabled={!plan}
+              className={`drawer-tab ${activeTab === "routes" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("routes")}
+            >
+              Routes {plan ? `(${plan.routes.length})` : ""}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "checkpoints"}
+              disabled={!selectedRoute}
+              className={`drawer-tab ${activeTab === "checkpoints" ? "is-active" : ""}`}
+              onClick={() => setActiveTab("checkpoints")}
+            >
+              Checkpoints {selectedRoute ? `(${selectedRoute.checkpoints.length})` : ""}
+            </button>
+          </nav>
+
+          <div className="drawer-body">
+            {error && (
+              <div className="error-banner" role="alert">
+                {error}
+              </div>
+            )}
+
+            <div style={{ display: activeTab === "plan" ? "block" : "none" }}>
+              <PlanForm
+                onSubmit={handlePlanSubmit}
+                onPreviewLocations={setPreviewLocations}
+                recentTrips={recentTrips}
+                initialPreset={initialPreset}
+                loading={loading}
+              />
+            </div>
+
+            {activeTab === "routes" && plan && (
+              <RouteCards
+                plan={plan}
+                selectedRouteId={selectedRouteId}
+                onSelectRoute={(id) => {
+                  setSelectedRouteId(id);
+                  setFocusedCheckpoint(null);
+                }}
+                onSelectDeparture={handleSelectDeparture}
+                onSelectCheckpoint={(cp) => setFocusedCheckpoint({ ...cp, _ts: Date.now() })}
+                loading={loading}
+              />
+            )}
+
+            {activeTab === "checkpoints" && selectedRoute && (
+              <CheckpointTable
+                route={selectedRoute}
+                onSelectCheckpoint={(cp) => setFocusedCheckpoint({ ...cp, _ts: Date.now() })}
+              />
+            )}
+          </div>
+        </aside>
+      )}
     </div>
   );
 }

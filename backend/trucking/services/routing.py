@@ -125,7 +125,13 @@ def _is_distinct_and_viable(
     candidate: RawRoute,
     accepted: list[RawRoute],
     fastest_duration: float,
+    origin: Coord,
+    destination: Coord,
 ) -> bool:
+    if haversine(candidate.coords[0][0], candidate.coords[0][1], origin[0], origin[1]) > 5.0:
+        return False
+    if haversine(candidate.coords[-1][0], candidate.coords[-1][1], destination[0], destination[1]) > 5.0:
+        return False
     if fastest_duration > 0 and candidate.duration_sec > MAX_DURATION_RATIO * fastest_duration:
         return False
     for existing in accepted:
@@ -172,7 +178,7 @@ def find_routes(
     for cand in parsed[1:]:
         if len(accepted) >= MAX_ROUTES:
             break
-        if _is_distinct_and_viable(cand, accepted, fastest_dur):
+        if _is_distinct_and_viable(cand, accepted, fastest_dur, origin, destination):
             accepted.append(cand)
 
     # Generate missing alternatives via perpendicular midpoint waypoints on the longest leg
@@ -212,7 +218,7 @@ def find_routes(
                     continue
                 for obj in via_routes:
                     cand = _parse_osrm_route(obj, truck_factor)
-                    if cand and _is_distinct_and_viable(cand, accepted, fastest_dur):
+                    if cand and _is_distinct_and_viable(cand, accepted, fastest_dur, origin, destination):
                         accepted.append(cand)
                         break
 

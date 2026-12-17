@@ -102,5 +102,9 @@ class RecommendTests(SimpleTestCase):
             ),
         )
         res = rank_routes([r1])
-        self.assertEqual(len(res.warnings), 1)
+        self.assertTrue(res.do_not_dispatch)
+        self.assertIsNone(res.recommended_route_id)
+        self.assertFalse(res.ranked[0].recommended)
+        self.assertIn("Do not dispatch", res.explanation)
+        self.assertGreaterEqual(len(res.warnings), 1)
         self.assertIn("delaying departure", res.warnings[0])

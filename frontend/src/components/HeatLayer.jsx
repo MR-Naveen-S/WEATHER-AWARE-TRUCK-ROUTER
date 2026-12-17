@@ -20,11 +20,11 @@ export default function HeatLayer({ heatmap, hour, visible }) {
   // Create ONE leaflet.heat layer instance once on mount
   useEffect(() => {
     const layer = L.heatLayer([], {
-      radius: 26,
+      radius: 28,
       blur: 18,
       maxZoom: 11,
       max: 1.0,
-      minOpacity: 0.25,
+      minOpacity: 0.32,
       gradient: HEAT_GRADIENT,
     }).addTo(map);
     layerRef.current = layer;
@@ -49,7 +49,9 @@ export default function HeatLayer({ heatmap, hour, visible }) {
       }
       const latlngs = heatmap.points.map((pt) => {
         const score = pt.scores[hour] ?? 0;
-        const intensity = HEAT_INTENSITIES[score] ?? 0.12;
+        const wind = pt.winds?.[hour] ?? 0;
+        const base = HEAT_INTENSITIES[score] ?? 0.12;
+        const intensity = score === 0 ? Math.min(0.24, base + wind / 180) : base;
         return [pt.lat, pt.lng, intensity];
       });
       layer.setLatLngs(latlngs);

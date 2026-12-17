@@ -106,6 +106,13 @@ class PlannerTests(SimpleTestCase):
         for pt in hm["points"]:
             self.assertEqual(len(pt["scores"]), 49)
 
+        # Departure advisor has 5 offset windows
+        self.assertEqual(len(heavy_plan["departure_advisor"]), 5)
+        self.assertEqual([d["offset_hours"] for d in heavy_plan["departure_advisor"]], [0, 3, 6, 12, 24])
+        self.assertIn("weather_alerts", heavy_plan)
+        self.assertIn("fuel_cost_usd", heavy_plan["routes"][0])
+        self.assertIn("crosswind_mph", heavy_plan["routes"][0]["checkpoints"][0])
+
     def test_weather_batching_and_single_dict_response(self):
         dep = datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc)
         single_payload = {

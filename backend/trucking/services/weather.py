@@ -32,6 +32,12 @@ class WeatherSeries:
     rain_in_hr: list[float]
     snow_in_hr: list[float]
     temp_f: list[float]
+    wind_dir_deg: list[float] | None = None
+    visibility_mi: list[float] | None = None
+    elevation_m: float = 0.0
+    fetched_at: str = ""
+    provider: str = "open-meteo"
+    missing_flags: list[bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,11 @@ class WeatherPoint:
     rain_in_hr: float
     snow_in_hr: float
     temp_f: float
+    wind_dir_deg: float = 0.0
+    visibility_mi: float = 10.0
+    data_status: str = "ok"
+    fetched_at: str = ""
+    provider: str = "open-meteo"
 
 
 def snap_to_grid(lat: float, lng: float, step: float = GRID_STEP_DEG) -> Coord:
@@ -71,35 +82,58 @@ def _parse_series(payload: dict) -> WeatherSeries:
 
     use_gusts = settings.WIND_USE_GUSTS
     winds_raw = hourly.get("wind_gusts_10m" if use_gusts else "wind_speed_10m") or []
+    wdir_raw = hourly.get("wind_direction_10m") or []
+    vis_raw = hourly.get("visibility") or []
     rain_raw = hourly.get("rain") or []
     showers_raw = hourly.get("showers") or []
     snow_raw = hourly.get("snowfall") or []
     temp_raw = hourly.get("temperature_2m") or []
+    elevation_m = float(payload.get("elevation") or 0.0)
 
     n = len(times)
     wind_mph: list[float] = []
+    wind_dir_deg: list[float] = []
+    visibility_mi: list[float] = []
     rain_in_hr: list[float] = []
     snow_in_hr: list[float] = []
     temp_f: list[float] = []
+    missing_flags: list[bool] = []
 
     for i in range(n):
-        w = winds_raw[i] if i < len(winds_raw) and winds_raw[i] is not None else 0.0
-        r = rain_raw[i] if i < len(rain_raw) and rain_raw[i] is not None else 0.0
+        raw_w = winds_raw[i] if i < len(winds_raw) else None
+        raw_r = rain_raw[i] if i < len(rain_raw) else None
+        raw_sn = snow_raw[i] if i < len(snow_raw) else None
+        is_missing = raw_w is None and raw_r is None and raw_sn is None
+
+        w = raw_w if raw_w is not None else 0.0
+        wd = wdir_raw[i] if i < len(wdir_raw) and wdir_raw[i] is not None else 0.0
+        vm = vis_raw[i] if i < len(vis_raw) and vis_raw[i] is not None else 16093.4
+        r = raw_r if raw_r is not None else 0.0
         sh = showers_raw[i] if i < len(showers_raw) and showers_raw[i] is not None else 0.0
-        sn = snow_raw[i] if i < len(snow_raw) and snow_raw[i] is not None else 0.0
+        sn = raw_sn if raw_sn is not None else 0.0
         tp = temp_raw[i] if i < len(temp_raw) and temp_raw[i] is not None else 0.0
 
         wind_mph.append(float(w))
+        wind_dir_deg.append(float(wd))
+        visibility_mi.append(float(vm) / 1609.344)
         rain_in_hr.append(float(r) + float(sh))
         snow_in_hr.append(float(sn))
         temp_f.append(float(tp))
+        missing_flags.append(is_missing)
 
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return WeatherSeries(
         times=times,
         wind_mph=wind_mph,
         rain_in_hr=rain_in_hr,
         snow_in_hr=snow_in_hr,
         temp_f=temp_f,
+        wind_dir_deg=wind_dir_deg,
+        visibility_mi=visibility_mi,
+        elevation_m=elevation_m,
+        fetched_at=now_iso,
+        provider="open-meteo",
+        missing_flags=missing_flags,
     )
 
 
@@ -217,7 +251,7 @@ def _fetch_batch(
     params = {
         "latitude": ",".join(f"{c[0]:.2f}" for c in cells),
         "longitude": ",".join(f"{c[1]:.2f}" for c in cells),
-        "hourly": "wind_speed_10m,wind_gusts_10m,rain,showers,snowfall,temperature_2m",
+        "hourly": "wind_speed_10m,wind_gusts_10m,wind_direction_10m,visibility,rain,showers,snowfall,temperature_2m",
         "wind_speed_unit": "mph",
         "precipitation_unit": "inch",
         "temperature_unit": "fahrenheit",
@@ -316,15 +350,31 @@ def fetch_weather_grid(
 
 
 def sample_at_time(series: WeatherSeries, target_dt: datetime) -> WeatherPoint:
-    """Select the forecast hour nearest to target_dt (rounded, clamped to series bounds)."""
+    """Select the forecast hour nearest to target_dt; flag beyond-horizon or missing as unavailable."""
     target_utc = target_dt.astimezone(timezone.utc)
     t0 = series.times[0]
+    t_end = series.times[-1]
     hours_diff = (target_utc - t0).total_seconds() / 3600.0
     idx = int(round(hours_diff))
     idx = max(0, min(len(series.times) - 1, idx))
+
+    beyond_horizon = target_utc > t_end + timedelta(hours=1) or target_utc < t0 - timedelta(hours=1)
+    is_missing = bool(series.missing_flags and idx < len(series.missing_flags) and series.missing_flags[idx])
+    if beyond_horizon or is_missing:
+        status = "unavailable"
+    elif series.provider == "met-no":
+        status = "stale" if target_utc > t0 + timedelta(hours=48) else "ok"
+    else:
+        status = "ok"
+
     return WeatherPoint(
         wind_mph=series.wind_mph[idx],
         rain_in_hr=series.rain_in_hr[idx],
         snow_in_hr=series.snow_in_hr[idx],
         temp_f=series.temp_f[idx],
+        wind_dir_deg=series.wind_dir_deg[idx] if series.wind_dir_deg else 0.0,
+        visibility_mi=series.visibility_mi[idx] if series.visibility_mi else 10.0,
+        data_status=status,
+        fetched_at=series.fetched_at,
+        provider=series.provider,
     )

@@ -40,7 +40,8 @@ class RankedRoute:
 
 @dataclass(frozen=True)
 class RecommendationResult:
-    recommended_route_id: str
+    recommended_route_id: str | None
+    do_not_dispatch: bool
     ranked: list[RankedRoute]
     explanation: str
     warnings: list[str]
@@ -50,11 +51,7 @@ def compute_owned_miles(
     checkpoint_miles: Sequence[float],
     total_distance_mi: float,
 ) -> list[float]:
-    """Assign each checkpoint the road span halfway to its neighbors.
-
-    First checkpoint starts at mile 0; last ends at total_distance_mi.
-    Invariant: sum(owned) == total_distance_mi.
-    """
+    """Assign each checkpoint the road span halfway to its neighbors."""
     n = len(checkpoint_miles)
     if n == 0:
         return []
@@ -74,7 +71,7 @@ def summarize_route(
     checkpoints: Sequence[CheckpointRisk],
     total_distance_mi: float,
 ) -> RouteSummary:
-    """Compute miles_by_level, mile-weighted avg_risk, and max_level for a route."""
+    """Compute miles_by_level, mile-weighted avg_risk (over known miles), and max_level."""
     miles_by_level = {k: 0.0 for k in LEVEL_KEYS.values()}
     if not checkpoints or total_distance_mi <= 0.0:
         return RouteSummary(
@@ -87,15 +84,21 @@ def summarize_route(
     owned = compute_owned_miles(cp_miles, total_distance_mi)
 
     weighted_sum = 0.0
+    known_miles = 0.0
     max_lvl = RiskLevel.LOW
     for cp, span in zip(checkpoints, owned):
         key = LEVEL_KEYS[cp.level]
         miles_by_level[key] += span
-        weighted_sum += float(cp.level) * span
-        if cp.level > max_lvl:
-            max_lvl = cp.level
+        if cp.level != RiskLevel.UNKNOWN:
+            weighted_sum += float(cp.level) * span
+            known_miles += span
+            if cp.level > max_lvl:
+                max_lvl = cp.level
 
-    avg_risk = weighted_sum / total_distance_mi if total_distance_mi > 0.0 else 0.0
+    avg_risk = weighted_sum / known_miles if known_miles > 0.0 else 0.0
+    if miles_by_level.get("unknown", 0.0) > 0.0 and max_lvl == RiskLevel.LOW:
+        max_lvl = RiskLevel.UNKNOWN
+
     return RouteSummary(
         miles_by_level=miles_by_level,
         avg_risk=avg_risk,
@@ -103,19 +106,12 @@ def summarize_route(
     )
 
 
-def _rank_key(route: RouteMetrics) -> tuple[float, float, float, float, float]:
-    """Deterministic ranking key with rounding to avoid float-noise tiebreaks.
-
-    Order:
-    1. No-Travel miles (hard disqualifier: closure-level conditions must never beat clear routes)
-    2. Severe miles
-    3. High miles
-    4. Average mile-weighted risk (0-4)
-    5. Shortest travel time (seconds)
-    """
+def _rank_key(route: RouteMetrics) -> tuple[float, float, float, float, float, float]:
+    """Deterministic ranking key: No-Travel -> Unknown -> Severe -> High -> AvgRisk -> Duration."""
     m = route.summary.miles_by_level
     return (
         round(m["no_travel"], 1),
+        round(m.get("unknown", 0.0), 1),
         round(m["severe"], 1),
         round(m["high"], 1),
         round(route.summary.avg_risk, 2),
@@ -137,9 +133,15 @@ def _format_duration_diff(diff_sec: float) -> str:
 
 def _build_explanation(
     winner: RouteMetrics,
-    all_routes: Sequence[RouteMetrics],
     fastest: RouteMetrics,
+    do_not_dispatch: bool,
 ) -> str:
+    if do_not_dispatch:
+        return (
+            "Do not dispatch: every available route encounters No-Travel conditions. "
+            "Delay departure until severe weather clears."
+        )
+
     wm = winner.summary.miles_by_level
     time_diff = winner.duration_sec - fastest.duration_sec
 
@@ -154,7 +156,6 @@ def _build_explanation(
             f"(avg risk {winner.summary.avg_risk:.2f}) while also being the fastest route."
         )
 
-    # Winner is slower than fastest — explain the safety tradeoff
     fm = fastest.summary.miles_by_level
     avoided: list[str] = []
     if round(fm["no_travel"], 1) > round(wm["no_travel"], 1):
@@ -184,12 +185,13 @@ def _build_explanation(
 
 
 def rank_routes(routes: Sequence[RouteMetrics]) -> RecommendationResult:
-    """Rank routes by safety first, then travel time, and generate explanation/warnings."""
+    """Rank routes by safety first, flagging do_not_dispatch if all routes have No Travel."""
     if not routes:
         raise ValueError("At least one route is required for ranking")
 
     sorted_routes = sorted(routes, key=_rank_key)
     winner = sorted_routes[0]
+    do_not_dispatch = round(winner.summary.miles_by_level["no_travel"], 1) > 0.0
 
     fastest = min(routes, key=lambda r: (round(r.duration_sec, 1), r.route_id))
     shortest = min(routes, key=lambda r: (round(r.distance_mi, 1), r.route_id))
@@ -205,21 +207,27 @@ def rank_routes(routes: Sequence[RouteMetrics]) -> RecommendationResult:
             RankedRoute(
                 route_id=r.route_id,
                 rank=idx,
-                recommended=(idx == 1),
+                recommended=(idx == 1 and not do_not_dispatch),
                 tags=tags,
             )
         )
 
     warnings: list[str] = []
-    if round(winner.summary.miles_by_level["no_travel"], 1) > 0.0:
+    if do_not_dispatch:
         warnings.append(
             "Even the safest route encounters No-Travel conditions. "
             "Consider delaying departure to let severe weather pass."
         )
+    if round(winner.summary.miles_by_level.get("unknown", 0.0), 1) > 0.0:
+        warnings.append(
+            "Some checkpoints have unknown weather data (unavailable or beyond forecast horizon); "
+            "verify conditions before dispatch."
+        )
 
-    explanation = _build_explanation(winner, sorted_routes, fastest)
+    explanation = _build_explanation(winner, fastest, do_not_dispatch)
     return RecommendationResult(
-        recommended_route_id=winner.route_id,
+        recommended_route_id=None if do_not_dispatch else winner.route_id,
+        do_not_dispatch=do_not_dispatch,
         ranked=ranked,
         explanation=explanation,
         warnings=warnings,

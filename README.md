@@ -140,7 +140,12 @@ npm run build
 
 ## Assumptions, Trade-offs & Scope
 
-- **Car-profile OSRM + `TRUCK_TIME_FACTOR=1.15`**: Public OSRM routes passenger cars (no bridge height/hazmat restrictions). Scaling durations by `1.15` approximates commercial truck speeds without requiring a paid routing API.
-- **Free-API fair-use limits**: Grid snapping (`0.05°`) and 30-min/24-h caching minimize Open-Meteo and Nominatim calls, though heavy bursts on public endpoints can still trigger HTTP 429 (surfaced cleanly as HTTP 502).
-- **Forecast horizon & timezones**: Departures are validated to `[now - 24h, now + 14d]` to match Open-Meteo's forecast window. The browser converts `datetime-local` to UTC ISO-8601; heatmap hour `0` is the departure hour.
-- **Intentionally left out**: User accounts/persistence (stateless by design), HOS mandatory rest-stop insertion, and truck-specific bridge/weight-restricted road graphs.
+- **Car-profile OSRM + `TRUCK_TIME_FACTOR=1.15`**: Public OSRM routes passenger cars (no bridge height, weight, or hazmat restrictions). A permanent **"Not truck-legal routing"** notice is shown in the UI.
+- **Free-API fair-use & attribution**:
+  - **Open-Meteo** ([terms](https://open-meteo.com/en/terms)): Non-commercial free tier (<10,000 calls/day, CC-BY attribution); `0.05°` grid snapping and 30-min caching minimize calls, with automatic fallback to **MET Norway (`api.met.no`)** on HTTP 429.
+  - **Geocoding**: Autocomplete uses **Open-Meteo Geocoding** → **Photon** (never Nominatim); **Nominatim** ([policy](https://operations.osmfoundation.org/policies/nominatim/)) is reserved for explicit searches only with a global `1.1s` rate limiter and 24h cache.
+  - **NWS Alerts (`api.weather.gov`)**: US corridors only, surfaced with explicit `ok | unavailable | not_applicable` status so missing alerts are never shown as "none active".
+- **Data honesty (`UNKNOWN`)**: Missing weather metrics or ETAs beyond the provider's forecast horizon are scored as `UNKNOWN` (`-1`), never `Low`. When all routes contain `No Travel` miles, the app displays **Do Not Dispatch** and the earliest safer departure window.
+- **FMCSA HOS Estimator (`hos.py`)**: Estimates 11h driving, 14h window, 30-min break after 8h driving, 10h off-duty reset, and 60h/7d or 70h/8d cycles (estimate only — not an ELD).
+- **Forecast horizon & timezones**: Departures are validated to `[now - 24h, now + 14d]`. Backend stores UTC ISO-8601; frontend displays local time with timezone abbreviations (`timeZoneName: "short"`).
+- **Deployment worker model**: `render.yaml` runs `gunicorn --workers 1 --threads 8` so `LocMemCache` and DRF anonymous rate limits are shared in one process.

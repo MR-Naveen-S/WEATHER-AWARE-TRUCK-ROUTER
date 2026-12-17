@@ -1,18 +1,49 @@
 import React from "react";
-import { RISK_LEVELS, formatDuration, formatEta } from "../utils.js";
+import { RISK_LEVELS, UNKNOWN_META, formatDuration, formatEta, getRiskMeta } from "../utils.js";
+import DecisionCard from "./DecisionCard.jsx";
+import RouteTimeline from "./RouteTimeline.jsx";
 
 export default function RouteCards({
   plan,
   selectedRouteId,
   onSelectRoute,
+  onSelectDeparture,
+  onSelectCheckpoint,
+  loading,
 }) {
   if (!plan) return null;
 
+  const selectedRoute = plan.routes.find((r) => r.id === selectedRouteId) || plan.routes[0];
+  const advisor = plan.departure_advisor || [];
+  const bestWindow =
+    advisor.length > 0
+      ? advisor.reduce((best, cur) =>
+          cur.no_travel_miles < best.no_travel_miles ||
+          (cur.no_travel_miles === best.no_travel_miles &&
+            cur.severe_miles < best.severe_miles) ||
+          (cur.no_travel_miles === best.no_travel_miles &&
+            cur.severe_miles === best.severe_miles &&
+            cur.avg_risk < best.avg_risk)
+            ? cur
+            : best
+        )
+      : null;
+
   return (
     <section className="results-section" aria-label="Route recommendation and options">
+      <DecisionCard
+        plan={plan}
+        selectedRoute={selectedRoute}
+        onSelectDeparture={onSelectDeparture}
+        loading={loading}
+      />
+
+      <RouteTimeline
+        route={selectedRoute}
+        onSelectCheckpoint={onSelectCheckpoint}
+      />
+
       <div className="rec-banner">
-        <div className="rec-banner-title">Dispatch Recommendation</div>
-        <p className="rec-explanation">{plan.explanation}</p>
         {plan.warnings && plan.warnings.length > 0 && (
           <ul className="warning-list">
             {plan.warnings.map((w, i) => (
@@ -21,6 +52,48 @@ export default function RouteCards({
               </li>
             ))}
           </ul>
+        )}
+        {plan.weather_alerts && plan.weather_alerts.length > 0 && (
+          <div className="nws-alerts-box">
+            <div className="nws-alerts-title">Active NWS Severe Weather Alerts</div>
+            {plan.weather_alerts.map((al, i) => (
+              <div key={i} className="nws-alert-item">
+                <strong>{al.event}</strong> ({al.severity}) &mdash; {al.headline || al.area}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {advisor.length > 0 && (
+          <div className="advisor-block">
+            <div className="advisor-label">Wait-or-Go Departure Advisor (click to re-plan)</div>
+            <div className="advisor-grid">
+              {advisor.map((win) => {
+                const meta = getRiskMeta(win.max_level);
+                const isBest = bestWindow && win.offset_hours === bestWindow.offset_hours;
+                const isCurrent = win.offset_hours === 0;
+                return (
+                  <button
+                    key={win.offset_hours}
+                    type="button"
+                    className={`advisor-card ${isCurrent ? "is-current" : ""} ${isBest ? "is-best" : ""}`}
+                    disabled={isCurrent || loading}
+                    onClick={() => onSelectDeparture && onSelectDeparture(win.departure)}
+                    title={`Depart at ${formatEta(win.departure)} • Avg Risk ${win.avg_risk.toFixed(2)}`}
+                  >
+                    <div className="advisor-card-top">
+                      <span className="advisor-dot" style={{ backgroundColor: meta.color }} />
+                      <span className="advisor-time">
+                        {win.offset_hours === 0 ? "Now" : `+${win.offset_hours}h`}
+                      </span>
+                    </div>
+                    <div className="advisor-risk">{win.avg_risk.toFixed(2)}</div>
+                    {isBest && <span className="advisor-best-tag">Best</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         )}
       </div>
 
@@ -62,18 +135,29 @@ export default function RouteCards({
 
               <div className="route-arrival">
                 Est. Arrival: {formatEta(route.arrival)}
+                {route.fuel_cost_usd != null && (
+                  <span>
+                    {" "}
+                    &bull; Est. Diesel: <strong>${route.fuel_cost_usd.toFixed(0)}</strong>
+                    {route.extra_fuel_usd > 0 ? ` (+$${route.extra_fuel_usd.toFixed(0)})` : ""}
+                  </span>
+                )}
+                <span> &bull; {route.checkpoints.length} checkpoints</span>
+                {route.hos_breaks && route.hos_breaks.length > 0 && (
+                  <span> &bull; {route.hos_breaks.length} HOS rest (+{route.hos_breaks.length * 10}h)</span>
+                )}
               </div>
 
               <div className="risk-bar" role="img" aria-label={`Risk breakdown: ${barAria}`}>
-                {RISK_LEVELS.map((lvl) => {
-                  const pct = (m[lvl.key] / totalMi) * 100;
+                {[...RISK_LEVELS, UNKNOWN_META].map((lvl) => {
+                  const pct = ((m[lvl.key] || 0) / totalMi) * 100;
                   if (pct <= 0) return null;
                   return (
                     <div
                       key={lvl.key}
                       className="risk-bar-seg"
                       style={{ width: `${pct}%`, backgroundColor: lvl.color }}
-                      title={`${lvl.label}: ${m[lvl.key]} mi`}
+                      title={`${lvl.icon} ${lvl.label}: ${m[lvl.key]} mi`}
                     />
                   );
                 })}
@@ -84,6 +168,7 @@ export default function RouteCards({
                 <span>High: <strong>{m.high} mi</strong></span>
                 <span>Severe: <strong>{m.severe} mi</strong></span>
                 <span>No Travel: <strong>{m.no_travel} mi</strong></span>
+                {(m.unknown || 0) > 0 && <span>Unknown: <strong>{m.unknown} mi</strong></span>}
               </div>
             </button>
           );

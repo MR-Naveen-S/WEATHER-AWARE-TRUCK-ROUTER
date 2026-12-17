@@ -53,10 +53,11 @@ class ApiTests(SimpleTestCase):
         with patch(
             "trucking.services.geocoding.search_locations",
             return_value=[{"label": "Dallas, TX", "lat": 32.7767, "lng": -96.7970}],
-        ):
+        ) as mock_search:
             ok = self.client.get("/api/geocode?q=Dallas")
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(len(ok.json()["results"]), 1)
+        mock_search.assert_called_once_with("Dallas", mode="autocomplete")
 
     def test_plan_success(self):
         dep = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
